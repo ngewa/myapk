@@ -1,0 +1,842 @@
+diff --git a/analysis/integrity-fix/FIX_PROPOSAL.md b/analysis/integrity-fix/FIX_PROPOSAL.md
+index 22ac4f17..a5a20675 100644
+--- a/analysis/integrity-fix/FIX_PROPOSAL.md
++++ b/analysis/integrity-fix/FIX_PROPOSAL.md
+@@ -1,9 +1,9 @@
+ # FIX PROPOSAL — surgical neutralisation of the send-path degradation
+ 
+-Status: **PROPOSAL ONLY — NOT APPLIED.** This document defines the patch and its rollback so it can be
+-reviewed/authorised first. The mandate was read-only until the root cause is established; the mechanism
+-is established (`ROOT_CAUSE.md`), activation is pending one runtime assertion
+-(`REPORT_RUNTIME_VALIDATION.md` §8).
++> **[POST-AUDIT REVISION — DRAFT]** Template B below is an inbound receive fix, not a send fix. Binary patch status is **HOLD — NOT AUTHORIZED** until all seven authorization requirements in §6 are met. The 32-bit emulation and ARM32 libraries contain equivalent code and are NOT covered by this 6-site proposal.
++
++Status: **PROPOSAL ONLY — NOT APPLIED (HOLD — NOT AUTHORIZED).** This document defines the patch and its rollback so it can be
++reviewed first. Runtime activation remains unverified. A same-session recording of all relevant gate values and guest-visible versus host syscall results is required (`REPORT_RUNTIME_VALIDATION.md` §8–§9, `REGRESSION_TESTS.md` §2.0–§2.1); see §6 for the full seven-point authorization rule.
+ 
+ ---
+ 
+@@ -39,7 +39,7 @@ Disassembly before/after:
+ 310770: 8b080280  add x0, x20, x8     ->  aa1403e0  mov x0, x20
+ ```
+ 
+-### 2.2 Template B — disable probabilistic length reduction (3 sites)
++### 2.2 Template B — disable inbound receive-length reduction (3 sites; recv, recvmsg, recvfrom)
+ 
+ Replace `add x8, x8, x9` (`8b090108`) with `nop` (`d503201f`):
+ 
+@@ -56,8 +56,7 @@ Disassembly before/after:
+ 310b8c: 8b090108  add x8, x8, x9     ->  d503201f  nop
+ ```
+ 
+-At each Type-B site the original length is already in `x8` (`ldr/ldur` immediately before the
+-`madd`), so the `nop` leaves `x8 == L` and the subsequent `str` writes the unmodified length.
++At each Template B site the received length `L` is loaded into `x8` a few instructions before the `add`, and the result is stored back to the same stack slot. The per-site liveness, flags, and method-tail analysis is in §2.5 and must be read site by site; the sites are structurally alike but NOT identical (different slots and base registers). With `nop`, `x8` keeps `L`, the following `str`/`stur` writes `L` back, so the stack slot, each internal socket method's return (`0x30d450`, `0x30fcc8`, `0x310cb4`), and `recvmsg` copy-out reload (`0x30fe0c`) see the full length. End-to-end propagation to the guest-visible syscall return across runtime-resolved dispatch remains UNVERIFIED (§2.5.4).
+ 
+ ### 2.4 Register context verified (read-only disassembly)
+ 
+@@ -85,12 +84,200 @@ Template B (`0x30fb94`; `0x30d364` and `0x310b48` are identical):
+ 30fbd0: cb0903e9  neg  x9, x9
+ 30fbd4: 9b082549  madd x9, x10, x8, x9  ; x9 = -(prng % L)
+ 30fbd8: 8b090108  add  x8, x8, x9       ; x8 = L - (prng % L)   <-- patched to nop
+-30fbdc: f81c03a8  stur x8, [x29,#-0x40] ; store degraded length
+-30fbe0: …                                ; x8 then used for the send length
++30fbdc: f81c03a8  stur x8, [x29,#-0x40] ; store degraded length (with nop: stores L unchanged)
++```
++
++The earlier draft comment on the next line, "x8 then used for the send length", was **incorrect** and is withdrawn: the following instructions overwrite `x8` (`ldp x10, x8, [sp]` at `0x30fbfc`); only the stack slot carries the length.
++
++This shows the patched instructions produce the reduced value stored for Template A / B at the points examined, and that `x20`/`x8` hold the true `N`/`L` there. That no *other* instruction can also reduce a returned length is UNVERIFIED.
++
++### 2.5 Template B — per-site instruction windows, register liveness and flags
++
++Source: read-only `objdump -d` of `lib/arm64-v8a/libuserkernel64.so` in the work tree (unmodified; SHA-256 in the final verification record). Addresses are vaddr == file offset. Applies to the arm64 `libuserkernel64.so` ONLY. Windows are abridged with `...`.
++
++#### 2.5.1 Site 1 — recv, `0x30d3a8`
++
++```
++30d38c: b.lt  0x30d3b0                ; gate skip when r1%100 < 50
++30d390: bl    0x25caa8                ; r2 := prng()
++30d394: ldr   x8, [sp,#0x18]          ; x8 := L
++30d398: sxtw  x9, w0
++30d39c: sdiv  x10, x9, x8
++30d3a0: neg   x9, x9
++30d3a4: madd  x9, x10, x8, x9         ; x9 = -(r2 % L)
++30d3a8: add   x8, x8, x9              ; <-- patched to nop
++30d3ac: str   x8, [sp,#0x18]          ; store length to stack slot
++30d3b0: ldr   x0, [x20,#0x398]        ; gate-skip target
++...
++30d3c4: bl    0x3d76ac
++30d3c8: mov   x9, #0xf7cf             ; x9 overwritten
++30d3cc: ldp   x10, x8, [sp]           ; x10, x8 overwritten
++30d3d4: ldr   x0, [sp,#0x18]          ; reload of the (possibly reduced) length
++...
++30d3f4: mov   x20, x0                 ; save into callee-saved x20 across unlock
++30d400: bl    0x6a1360                ; unlock (x20 preserved by AAPCS64)
++30d428: bl    0x6a5850                ; futex syscall@plt (if needed; x20 preserved)
++30d434: mov   x0, x20                 ; x0 := L' (or L)
++30d450: ret                           ; method 0x30d0e0 returns L' in x0
++```
++
++- Liveness: `x9` is written at `0x30d3c8` and `x10`/`x8` by `ldp` at `0x30d3cc` before any read, so none of `x8`/`x9`/`x10` carries a value out of the window; only the stack slot `[sp,#0x18]` does.
++- Flags: `cmp w8,#0x32` (`0x30d388`) is consumed by `b.lt` (`0x30d38c`) before the `bl` at `0x30d390`; nothing between `0x30d390` and `0x30d3d4` was seen reading NZCV. `add` (non-`S`) and `nop` do not write flags.
++- Return trace boundary: inside method `0x30d0e0`, `0x30d3d4` reloads `[sp,#0x18]` into `x0`, `0x30d3f4` preserves it in `x20`, and `0x30d434`/`0x30d450` returns `L'` in `x0` (**PROVEN** up to `0x30d450: ret`). However, `0x30d0e0` is called indirectly via `.bss:0x780ed0` slot `+0x1d0`; while `fd` wrapper `0x43c644` (`0x43c6b0..0x43c6f8`) forwards `x0`, not all slot `+0x1d0` callers preserve `x0` (e.g. `0x45e500`/`0x4b1078` tail-call unlock with `x0` set to a lock object) and the guest syscall table holds runtime-resolved trampolines (§2.7). **Guest-visible return propagation is therefore UNVERIFIED.**
++
++#### 2.5.2 Site 2 — recvmsg, `0x30fbd8` (reload `0x30fe0c`)
++
++```
++30fbbc: b.lt  0x30fbe0                ; gate skip
++30fbc0: bl    0x25caa8                ; r2 := prng()
++30fbc4: ldur  x8, [x29,#-0x40]        ; x8 := L
++30fbc8: sxtw  x9, w0
++30fbcc: sdiv  x10, x9, x8
++30fbd0: neg   x9, x9
++30fbd4: madd  x9, x10, x8, x9         ; x9 = -(r2 % L)
++30fbd8: add   x8, x8, x9              ; <-- patched to nop
++30fbdc: stur  x8, [x29,#-0x40]        ; store length to stack slot
++30fbe0: ldr   x0, [x21,#0x398]        ; gate-skip target
++...
++30fbf4: bl    0x3d76ac
++30fbf8: mov   x9, #0xf7cf             ; x9 overwritten
++30fbfc: ldp   x10, x8, [sp]           ; x10, x8 overwritten
++...
++30fe0c: ldur  w22, [x29,#-0x40]       ; recvmsg copy-out reload (32-bit w22)
++30fe14: stur  xzr, [x29,#-0x40]       ; reset slot to 0 (copied-bytes accumulator)
++30fe18: cbz   x8, 0x30fc50            ; msg_iovlen == 0 -> return 0
++30fe1c: cbz   w22, 0x30fc50           ; w22 == 0 -> return 0
++...                                   ; copy-out loop: copies min(iov_len, w22) per iovec
++30fe68: ldur  x0, [x29,#-0x40]        ; load bytes copied so far
++30fe74: add   x0, x0, x21             ; accumulate copied bytes
++30fe78: sub   w22, w22, w21
++30fe7c: stur  x0, [x29,#-0x40]        ; store updated sum
++...
++30fe94: b     0x30fc50                ; x0 = accumulated copied bytes (or -14 at 30fe9c)
++30fc50: mov   x20, x0                 ; save into callee-saved x20 across free/unlock
++30fca8: mov   x0, x20
++30fcc8: ret                           ; method 0x30f55c returns x0
++```
++
++- `0x30fe0c` is the **recvmsg copy-out reload**: it reads the slot written at `0x30fbdc`. It is *not* a patch site.
++- Liveness: `x9` rewritten at `0x30fbf8`, `x10`/`x8` by `ldp` at `0x30fbfc`; none live out of the window. Only the stack slot carries `L`.
++- Flags: `cmp w8,#0x32` (`0x30fbb8`) is consumed by `b.lt` (`0x30fbbc`) before the `bl` at `0x30fbc0`; no NZCV reader was seen before the next flag-setting instruction. `add`/`nop` write no flags.
++- Copy-out vs. return trace boundary: **PROVEN** statically that `0x30fe0c..0x30fe94` caps iovec copy-out at `w22 = L'` (`0x30fe14` clears `[x29,#-0x40]`, `0x30fe68..0x30fe7c` accumulates copied bytes, `0x30fea0` stores `-14` on first-iovec fault). On non-faulting calls with `msg_iovlen != 0` and `L' <= 0xffffffff` (`w22` is 32-bit), `0x30fc50..0x30fcc8` returns the copied byte sum (`L'`) from method `0x30f55c`. **Do not equate copy-out with guest-visible return:** syscall table slot `0x737200` (`recvmsg`) holds a runtime-resolved trampoline (`0x469b78`), so end-to-end delivery to the guest-visible syscall return is **UNVERIFIED**.
++
++#### 2.5.3 Site 3 — recvfrom, `0x310b8c`
++
++```
++310b70: b.lt  0x310b94                ; gate skip
++310b74: bl    0x25caa8                ; r2 := prng()
++310b78: ldur  x8, [x29,#-0x20]        ; x8 := L
++310b7c: sxtw  x9, w0
++310b80: sdiv  x10, x9, x8
++310b84: neg   x9, x9
++310b88: madd  x9, x10, x8, x9         ; x9 = -(r2 % L)
++310b8c: add   x8, x8, x9              ; <-- patched to nop
++310b90: stur  x8, [x29,#-0x20]        ; store length to stack slot
++310b94: ldr   x0, [x22,#0x398]        ; gate-skip target
++...
++310ba8: bl    0x3d76ac
++310bac: mov   x9, #0xf7cf             ; x9 overwritten
++310bb0: ldp   x10, x8, [sp,#0x8]      ; x10, x8 overwritten
++310bb8: ldr   w22, [sp,#0x1c]         ; host addrlen (socklen_t), NOT data length
++...                                   ; 310bdc..310c44: sockaddr & addrlen copy-out
++310c48: ldur  x0, [x29,#-0x20]        ; load data length L' (or -14/-22 on addr error)
++310c54: mov   x20, x0                 ; save into callee-saved x20 across unlock
++310c94: mov   x0, x20
++310cb4: ret                           ; method 0x310880 returns x0
+ ```
+ 
+-This confirms the two patched instructions are the *only* producers of the reduced value, and that
+-`x20`/`x8` hold the true `N`/`L` at those points.
++- Liveness: `x9` rewritten at `0x310bac`, `x10`/`x8` by `ldp` at `0x310bb0`; none live out of the window.
++- Flags: `cmp w8,#0x32` (`0x310b6c`) is consumed by `b.lt` (`0x310b70`) before the `bl` at `0x310b74`; no NZCV reader was seen in the window. `add`/`nop` write no flags.
++- `[sp,#0x1c]` vs. `0x310c48` (**PROVEN** inside method `0x310880`): `[sp,#0x1c]` is the `socklen_t *addrlen` output from host `recvfrom@plt` (`0x3109e4`); `0x310bb8`/`0x310bcc` copies it into `w22`/`[x29,#0x1c]` solely for peer `sockaddr`/`addrlen` copy-out (`0x310bdc..0x310c44`). On non-faulting `addrlen`/`sockaddr` copy-out, `0x310c48` is the consumer that loads the data-length slot `[x29,#-0x20]` (`L'`) into `x0`, returning `L'` at `0x310cb4: ret`.
++- Return trace boundary: propagation from method `0x310880` `ret` (`0x310cb4`) through the guest syscall dispatch is **UNVERIFIED** because syscall table slot `0x7371d8` (`recvfrom`) holds a runtime-resolved trampoline (`0x4699f8`) rather than a static call to `0x43c6fc`.
++
++#### 2.5.4 Template B evidence matrix
++
++| Site | Stack length reduction | Copy-out effect | Guest-visible return | Evidence boundary |
++|---|---|---|---|---|
++| `recv` (`0x30d3a8`, reload `0x30d3d4`) | **PROVEN** (`[sp,#0x18] := L'`) | None inside `0x30d0e0`; host writes full `L` to caller-supplied buffer (`x22`) | **UNVERIFIED** | Method `0x30d0e0` returns `L'` at `0x30d450: ret` (**PROVEN**); indirect slot `+0x1d0` has non-preserving callers and syscall table dispatch is runtime-resolved |
++| `recvmsg` (`0x30fbd8`, reload `0x30fe0c`) | **PROVEN** (`[x29,#-0x40] := L'`) | **PROVEN**: bounce `[sp,#0x28]` holds `L`; `0x30fe0c..0x30fe94` scatters only `L'` across iovecs | **UNVERIFIED** | Copy-out cap at `L'` and method `0x30f55c` return (`0x30fcc8: ret`) are traced (**PROVEN**); syscall slot `0x737200` is a runtime-resolved trampoline (`0x469b78`); copy-out != guest return |
++| `recvfrom` (`0x310b8c`, load `0x310c48`) | **PROVEN** (`[x29,#-0x20] := L'`) | None for payload inside `0x310880`; host writes full `L` to caller buffer (`x24`); `[sp,#0x1c]` (`0x310bb8`) is `addrlen` for `sockaddr` copy-out | **UNVERIFIED** | `0x310c48` loads `[x29,#-0x20]` (`L'`) to `0x310cb4: ret` (**PROVEN**); syscall slot `0x7371d8` is a runtime-resolved trampoline (`0x4699f8`), so guest return propagation is unverified |
++
++#### 2.5.5 Scope
++
++The six-site proposal is for the arm64 `libuserkernel64.so` only. It is **not** extended to the ARM32 / 32-bit binaries (`libuserkernel32emu.so`, `libuserkernel32.so`, `libuserkernel.so`, `libuserkernelemu.so`); their code has separate offsets and was not analysed to this depth.
++
++### 2.6 Zero-length behaviour at the Template B `SDIV` (revision 3)
++
++Question: can `L == 0` (or `L < 0`) reach the `sdiv x10, x9, x8` of each Template B site? Source: read-only `objdump -d` of the unmodified `lib/arm64-v8a/libuserkernel64.so`. Labels PROVEN = read directly from instructions; INFERENCE = reasoning on top of them.
++
++**Result (PROVEN, static control flow):** each site is preceded by an explicit guard `cmp x8,#1 ; b.lt <skip>` (signed) followed by an upper-bound guard `cmp x8,<capacity> ; b.hi <skip>`. `<skip>` is the first instruction after the whole block, so `L <= 0` skips the gate checks, both PRNG calls, the `sdiv`, the `add` and the store. The gate (`0x18ab`/`0x18bc`/`0x1309`/`0x18c6` checks) is evaluated only after the guard passes.
++
++Exact guard evidence:
++
++```
++Site 1 recv (0x30d3a8): source of x8 = stack slot [sp,#0x18]
++30d308: str  x24, [sp,#0x18]      ; x24 = bytes received so far (loop accumulator)
++30d30c: bl   0x30d64c             ; x2 = &[sp,#0x18] (callee may update the slot)
++30d310: ldr  x8, [sp,#0x18]       ; x8 := L (reload after callee)
++30d31c: cmp  x8, #0x1
++30d320: b.lt 0x30d3b0             ; L < 1  -> skip (zero/negative never reaches sdiv)
++30d324: cmp  x8, x21              ; x21 = caller buffer length ([x29,#-0x8])
++30d328: b.hi 0x30d3b0             ; L > buffer length -> skip
++30d32c..30d360: gate checks (0x18ab / 0x18bc / 0x1309, fallback 0x18c6) -> skip target 0x30d3b0
++30d364..30d38c: PRNG #1, %100 >= 50 test, b.lt 0x30d3b0
++30d390: bl   0x25caa8             ; PRNG #2
++30d394: ldr  x8, [sp,#0x18]       ; x8 := L (same slot, no store since 30d310)
++30d39c: sdiv x10, x9, x8
++
++Site 2 recvmsg (0x30fbd8): source of x8 = [x29,#-0x40], written by `stur x0` after host recvmsg (0x30f868)
++30fb44: ldur x8, [x29,#-0x40]
++30fb48: cmp  x8, #0x1
++30fb4c: b.lt 0x30fbe0             ; L < 1 -> skip
++30fb50: ldur x9, [x29,#-0x38]     ; total iovec capacity
++30fb54: cmp  x8, x9
++30fb58: b.hi 0x30fbe0             ; L > capacity -> skip
++30fb5c..30fb90: gate checks;  30fb94..30fbbc: PRNG #1 and %100 test (b.lt 0x30fbe0)
++30fbc0: bl   0x25caa8             ; PRNG #2
++30fbc4: ldur x8, [x29,#-0x40]     ; same slot
++30fbcc: sdiv x10, x9, x8
++
++Site 3 recvfrom (0x310b8c): source of x8 = [x29,#-0x20]
++310ac8: stur x26, [x29,#-0x20]    ; x26 = bytes received so far
++310acc: bl   0x310ebc             ; x2 = x29-0x20 (callee may update the slot)
++310afc: ldur x8, [x29,#-0x20]
++310b00: cmp  x8, #0x1
++310b04: b.lt 0x310b94             ; L < 1 -> skip
++310b08: cmp  x8, x23              ; x23 = buffer length ([x29,#-0x10])
++310b0c: b.hi 0x310b94
++310b10..310b44: gate checks; 310b48..310b70: PRNG #1 and %100 test (b.lt 0x310b94)
++310b74: bl   0x25caa8             ; PRNG #2
++310b78: ldur x8, [x29,#-0x20]
++310b80: sdiv x10, x9, x8
++```
++
++Supporting facts and evidence boundaries:
++- **Direct branch scan (statically checked):** a scan of every direct branch in `0x300000..0x320000` found **no branch from outside** into the guarded regions `0x30d32c..0x30d3b0`, `0x30fb5c..0x30fbe0`, `0x310b10..0x310b94`.
++- **Indirect branch destinations (`br`):** not enumerated. Reachability via indirect branches is therefore not ruled out exhaustively.
++- **PRNG side-effect assumption (inference):** between each guard and its `sdiv`, the only call is `bl 0x25caa8` (PRNG) and no store writes the length stack slot before `0x30d3ac` / `0x30fbdc` / `0x310b90`. Because `0x25caa8` takes no pointer argument, inferring that it does not modify the caller's stack slot is an **inference**.
++- **Static vs. runtime boundary:** under the checked direct control flow and inferred PRNG non-interference, `L` at `sdiv` satisfies `1 <= L <= capacity`, so `L <= 0` takes the skip edge without calling the PRNG and non-zero `L` is not reduced to `0`. Static control-flow evidence must not be described as runtime validation.
++- **Zero-length runtime tests (`Z1`–`Z7`):** **not executed** in this documentation-only pass (defined in `REGRESSION_TESTS.md` §2.2b; reaching the guard with `0` on the host-return path was read statically for site 1 at `0x30d25c..0x30d2f0` and site 3 at `0x310a18..0x310aa8`, runtime behaviour remains unverified).
++- recvmsg zero-length: when the total iovec length is zero the bounce allocation at `0x30f6bc` is skipped (`cbz x22` / `cbz w22` at `0x30f6ac`/`0x30f6b0`), and the copy-out skips when the reload `w22 == 0` (`cbz w22, 0x30fc50` at `0x30fe1c`).
++- **AArch64 `SDIV` by zero (architectural, not runtime-tested):** no exception; the quotient is `0`. If the guard did not exist, `x10 = 0`, `madd x9 = 0*0 + (-r1) = -r`, `add x8 = 0 + (-r) = -r`, i.e. a negative stored length. This sequence is **not reachable** according to the guards above; it is documented only to show what a bypass would do.
++- Patch consequence: the six-site proposal (NOP of the `add`) does not touch the guards; zero-length behaviour is unchanged by the patch. Template A is separate: its `sdiv x9, x8, x20` divides by `N = x20`; the entry paths to `0x30cbd8` (from `0x30cbc0`/`0x30cbcc`) are reached only after `cmp x0,#1; b.lt` at `0x30cba8` falls through, and the other path re-checks at `0x30cbd0`. PROVEN for the `0x30cc38` block; the blocks at `0x30f058` and `0x310770` have the same `cmp x0,#1; b.lt` immediately before the gate (`0x30eff0`, `0x310708`) but their predecessor paths were not individually traced: UNVERIFIED.
++
++### 2.7 `readv` and `recvmmsg` paths (revision 3)
++
++What was traced (PROVEN from instructions):
++- The six socket methods are stored by a static initialiser into the class table at `.bss:0x780ed0` through the thunks `0x311e20..0x311e60`: slot `+0x1d0` -> thunk `0x311e40` -> `0x30d0e0` (recv, Site 1); `+0x1e0` -> `0x311e48` -> `0x310880` (recvfrom, Site 3); `+0x208` -> `0x311e5c` -> `0x30f55c` (recvmsg, Site 2).
++- Socket syscall wrappers call these slots through the file class table after an `S_ISSOCK` check. Example: `0x43c658..0x43c6b0` (`mode & 0xf000 == 0xc000`, then `ldr x8,[x8,#0x1d0]; blr x8`). Callers of slot `0x208`: `0x43cbc0`, `0x449d88`, `0x45638c`, `0x45e824`, `0x47d6c4`, `0x4b144c`, each a single dispatch, none inside an iteration over a message vector.
++- recvmsg (`0x30f55c`): a bounce buffer is allocated at `0x30f6bc` whenever the total iovec length is non-zero, **regardless of the iovec count**; the host `recvmsg` is issued at `0x30f864` on a msghdr built over that bounce buffer; copy-out (`0x30fe0c..0x30fe94`) reloads the stored length into `w22`, loops over the iovec array (16-byte entries, count at `[x20,#0x18]`), copies `min(iov_len, remaining)` from the bounce buffer to each iovec base, subtracts from `w22` and stops at `w22 == 0`. So with a reduced `L'` only the first `L'` bytes are scattered, each iovec independently, and the rest of the bounce data is discarded.
++- recv (`0x30d0e0`) and recvfrom (`0x310880`) receive into a buffer pointer supplied by their caller (`x22` / `x24`); whether that pointer is the guest buffer or a bounce buffer depends on the caller, and a shortened guest-visible return `L'` does not imply shortened contents in that buffer. This is distinct from `recvmsg`'s proven bounce-buffer copy-out (`0x30f6bc`, `0x30fe0c..0x30fe94`).
++
++What could NOT be established (UNVERIFIED):
++- `read`: **UNVERIFIED** — `read` does not inherit the proven `recv` behaviour; no static path from `read` to slot `+0x1d0` was traced.
++- `readv(1)` and `readv(>=2)`: the syscall table at `0x736b60` (slot `n` = syscall `n`, via the stubs `0x457958...`) holds, for `readv` (slot 65 = `0x736d68`) and for the receive syscalls (`recvfrom` `0x7371d8`, `recvmsg` `0x737200`, `recvmmsg` `0x7372f8`), trampolines (`0x4675d0`, `0x4699f8`, `0x469b78`, `0x46a3d0`) that call `0x3aea98` and `0x3b2514` and then branch through **the same slot**. The static slot content is the trampoline itself, so the real implementation is supplied by something not visible in this file (runtime-populated or patched). No static path from `readv` to a socket receive method was found. Therefore it is **UNVERIFIED** whether `readv(1)` uses a direct guest buffer, whether `readv(>=2)` uses a bounce buffer, and how the returned length controls copy-out for `readv`. The earlier statements for `readv(1)` / `readv(>=2)` are withdrawn as unproven, and `recvmsg`'s proven bounce-buffer copy-out is not generalised to `read`, `readv`, or `recvmmsg`.
++- `recvmmsg`: no function that loops over `mmsghdr` entries and calls slot `0x208` was found; the syscall slot is a trampoline as above. It is **UNVERIFIED** whether `recvmmsg` reaches the Template B recvmsg path, how per-message `msg_len` is set, and how each iovec is copied out. Shared helper names are not used as evidence.
++- The six-site proposal is therefore only claimed to cover `recv`, `recvfrom` and `recvmsg` through the proven slots; coverage of `read`, `readv(1)`, `readv(>=2)`, and `recvmmsg` is UNVERIFIED and must be measured with the tests in `REGRESSION_TESTS.md` §2.2c in a same-session gate-recorded run.
+ 
+ ### 2.3 Why this is minimal and safe
+ 
+@@ -98,7 +285,8 @@ This confirms the two patched instructions are the *only* producers of the reduc
+ - The shared PRNG (`0x25caa8`) is untouched → all other PRNG consumers behave exactly as before.
+ - The six gate predicates and their side effects (e.g. `[sock+0x1c5]` latch) still execute; only the
+   value produced for the caller is corrected.
+-- `sendto`/`send`/`sendmsg`/`write` semantics are restored to "return the true length".
++- Outbound return values (at the three Template A sites) are restored to the host syscall result; inbound stack length slots, internal method returns (`0x30d450`, `0x30fcc8`, `0x310cb4`), and `recvmsg` copy-out are restored to the full received length `L` (guest-visible return propagation for inbound paths remains UNVERIFIED).
++- Not covered: `libuserkernel32emu.so`, `libuserkernel32.so`, `libuserkernel.so`, `libuserkernelemu.so` (equivalent machinery; separate offsets, see `POST_AUDIT_REVIEW.md` §6).
+ 
+ ## 3. How to apply (for review; do not run yet)
+ 
+@@ -167,13 +355,20 @@ sign with a **different** key, you must also update the 20-byte pin at file offs
+   - `.bak`: `96db39d3…`
+ - To roll back: `mv libuserkernel64.so.bak_prefix libuserkernel64.so` and rebuild/re-sign.
+ 
+-## 6. Decision gate before applying
++## 6. Patch authorization criteria (HOLD — NOT AUTHORIZED)
++
++Current status: **HOLD — NOT AUTHORIZED.**
++
++Applying the patch requires **all seven** of the following conditions simultaneously (no implicit waivers, no partial substitutions):
++
++1. Single-session runtime evidence is available.
++2. All relevant runtime gate values (`ctx+0x18ab`, `ctx+0x18bc`, `ctx+0x1309`, `global+0x1b`, `ctx+0x18c6`) are recorded in that same session.
++3. Host syscall result and guest-visible result are recorded as paired observations in that same session (with peer-side payload checks for outbound tests).
++4. The regression baseline and test results (`REGRESSION_TESTS.md`) are reproducible.
++5. The owner explicitly approves the intent and scope of the patch.
++6. The 32-bit and sibling binary scope (`libuserkernel32emu.so`, `libuserkernel32.so`, `libuserkernel.so`, `libuserkernelemu.so`) has been decided.
++7. All relevant risks and UNVERIFIED findings have been reviewed.
+ 
+-Apply only after either:
+-- a runtime assertion confirms `(ctx+0x18ab & 0x81)!=0` (or fallback true) and `ctx+0x1309==0`
+-  together with a short UDP `sendto`, **or**
+-- an owner decision accepts the mechanism-level proof and wants the blunt fix.
++If any single requirement above is unmet, the status remains **HOLD — NOT AUTHORIZED**.
+ 
+-If the goal is to keep the vendor "weak network simulation" for non-entitled users, do **not** apply
+-Variant 1; instead pursue Variant 3 (fix the entitlement/config source) so the feature stays intact
+-for its intended population.
++If the owner decides to preserve the vendor "weak network simulation" for non-entitled users, Variant 1 must not be authorized; Variant 3 (fixing the entitlement/config source) would be evaluated separately under the same criteria.
+diff --git a/analysis/integrity-fix/INDEX.md b/analysis/integrity-fix/INDEX.md
+index db54bf15..93074845 100644
+--- a/analysis/integrity-fix/INDEX.md
++++ b/analysis/integrity-fix/INDEX.md
+@@ -1,5 +1,7 @@
+ # INDEX — VPhoneOS 4.13.2 UDP send-path investigation
+ 
++> **[POST-AUDIT REVISION — DRAFT]** Outbound (Template A) and inbound (Template B) are now separated; activation remains unproven; equivalent code exists in the 32-bit libraries. New: `POST_AUDIT_REVIEW.md`, `POST_AUDIT_CHANGELOG.md`. Revision 3 / surgical pass: Template B zero-length guards checked via static direct control flow (`FIX_PROPOSAL.md` §2.6 — indirect branches not enumerated, PRNG non-interference inferred, runtime tests `Z1`–`Z7` not executed); Template B guest-visible return propagation across syscall dispatch is **UNVERIFIED** (`FIX_PROPOSAL.md` §2.5.4); `read`, `readv(1)`, `readv(>=2)`, and `recvmmsg` paths UNVERIFIED (§2.7); runtime activation stays unverified until same-session gate values and guest vs. host syscall results are recorded; ARM32 excluded; patch status is **HOLD — NOT AUTHORIZED** (`FIX_PROPOSAL.md` §6).
++
+ Read-only forensic investigation of the `sendto()` partial-return failure in
+ `lib/arm64-v8a/libuserkernel64.so`. **No binary in this repository was modified.**
+ 
+@@ -9,22 +11,23 @@ Date: 2026-12-08 · Device: arm64 Android host running VPhoneOS 4.13.2 (guest An
+ 
+ | File | Purpose | Key result |
+ |---|---|---|
+-| [`REPORT_BINARY_FORENSICS.md`](REPORT_BINARY_FORENSICS.md) | Static ELF/disassembly proof | 6 degradation sites, `x0 = N - prng%N` + 50 % length cut; internal PRNG `0x25caa8` |
++| [`REPORT_BINARY_FORENSICS.md`](REPORT_BINARY_FORENSICS.md) | Static ELF/disassembly proof | 6 degradation sites, `x0 = N - prng%N` + ~50 % gate-entry receive cut; internal PRNG `0x25caa8` |
+ | [`ROOT_CAUSE.md`](ROOT_CAUSE.md) | Causal chain | Mechanism **proven**; trigger state **conditional** (no root/live memory) |
+ | [`REPORT_SIGNATURE_INTEGRITY.md`](REPORT_SIGNATURE_INTEGRITY.md) | Validate 3 prior claims | `44a81c45…` in v7a ✔, `61ed377e…` test-key re-sign ✔, `0x59641c` compare ✘ (misattributed) |
+-| [`REPORT_RUNTIME_VALIDATION.md`](REPORT_RUNTIME_VALIDATION.md) | Evidence from logs / adb | `progress=100` observed; gate bytes not observable without root |
+-| [`FIX_PROPOSAL.md`](FIX_PROPOSAL.md) | Surgical patch (not applied) | 6 × 4-byte edits, 24 bytes, PRNG untouched |
++| [`REPORT_RUNTIME_VALIDATION.md`](REPORT_RUNTIME_VALIDATION.md) | Evidence from logs / adb | Engine `progress=100` logged (`ctx+0x18bc` equivalence UNVERIFIED); gate bytes not observable without root |
++| [`FIX_PROPOSAL.md`](FIX_PROPOSAL.md) | Surgical patch (HOLD — NOT AUTHORIZED) | 6 × 4-byte edits, 24 bytes, PRNG untouched; 7 mandatory authorization criteria |
+ | [`REGRESSION_TESTS.md`](REGRESSION_TESTS.md) | Test plan + acceptance matrix | UDP atomicity is the decisive test |
+ | [`PATCH_CHANGELOG.md`](PATCH_CHANGELOG.md) | Binary states, prior edits, rollback | 112 ranges / 1456 bytes delta vs APK; send region untouched |
+ 
+ ## One-paragraph conclusion
+ 
+ The emulation layer (`libuserkernel64.so`) contains vendor code that rewrites a successful
+-`sendto`/`send` return value `N` to `N - (prng % N)` (3 sites) and, with ~50 % probability, shortens
+-the pending length before sending (3 sites). On a real UDP socket a partial-positive return is
+-impossible, so this block is the only possible source of the symptom. It is gated by
++`sendto`/`send` return value `N` to `N - (prng % N)` (3 sites, Template A) and, on gate entry
++(~50 %), may reduce the pending *received* length (3 sites, Template B; receive-side, shortens only
++if `r2 % L != 0`, never for `L = 1`). On a real UDP socket a partial-positive return is
++impossible, so Template A is the identified source of the outbound symptom (exclusivity UNVERIFIED). It is gated by
+ `ctx[0x18ab]&0x81`, `ctx[0x18bc]>=100` (boot progress), `ctx[0x1309]==0`, with fallbacks
+-`global[0x1b]&2` / `ctx[0x18c6]`. Boot progress 100 is observed at runtime; the remaining flag bytes
++`global[0x1b]&2` / `ctx[0x18c6]`. Engine boot progress 100 is logged, but its equivalence with `ctx[0x18bc]` is UNVERIFIED and PRIMARY needs all three conditions; the flag bytes
+ could not be read without root. The APK is re-signed with the AOSP test key and the arm64 cert pin was
+ swapped accordingly, so signature/integrity is **not** the cause on this arm64 device, and none of the
+ existing user patches touch the send region.
+@@ -41,5 +44,4 @@ existing user patches touch the send region.
+ 
+ - Reports complete. Source tree binaries unchanged (`763f6552…` / `bf57e75d…`).
+ - `analysis/` is untracked in git (uncommitted).
+-- Next action (requires authorisation): runtime gate-value assertion, then apply
+-  `FIX_PROPOSAL.md` if approved.
++- Binary patch status: **HOLD — NOT AUTHORIZED** (`FIX_PROPOSAL.md` §6). Requires all seven authorization requirements (same-session gate + paired host/guest evidence, reproducible baseline, owner intent/scope approval, 32-bit scope decision, and review of UNVERIFIED risks).
+diff --git a/analysis/integrity-fix/REGRESSION_TESTS.md b/analysis/integrity-fix/REGRESSION_TESTS.md
+index 53851491..b308f831 100644
+--- a/analysis/integrity-fix/REGRESSION_TESTS.md
++++ b/analysis/integrity-fix/REGRESSION_TESTS.md
+@@ -36,6 +36,32 @@ apksigner verify --print-certs VPhoneOS_4.13.2_fixnet_aligned.apk
+ 
+ ## 2. Core functional tests (inside guest)
+ 
++### 2.0a Three-layer acceptance structure (static vs. measured vs. UNVERIFIED)
++
++All regression criteria are separated into three layers so unexecuted or unverified claims are not treated as established results:
++
++- **Layer A — Static expectations (proven from disassembly only; not runtime validation):**
++  - Template A (`0x30cc38`, `0x30f058`, `0x310770`): pre-patch `add x0, x20, x8` computes `N - (r mod N)` in `[1, N]`; proposed `mov x0, x20` preserves `x20 = N`.
++  - Template B (`0x30d3a8`, `0x30fbd8`, `0x310b8c`): pre-patch `add x8, x8, x9` stores `L' = L - (r2 mod L)` in `[1, L]` to the stack length slot (`[sp,#0x18]`, `[x29,#-0x40]`, `[x29,#-0x20]`) and each internal socket method (`0x30d0e0` -> `0x30d450`, `0x30f55c` -> `0x30fcc8`, `0x310880` -> `0x310cb4`) returns `L'` (with `recvmsg` copy-out `0x30fe0c..0x30fe94` capped at `L'`); proposed `nop` preserves `L` in the slot and copy-out.
++  - Zero-length guards (`0x30d31c`, `0x30fb48`, `0x310b00`): `cmp x8,#1; b.lt <skip>` and `cmp x8,<capacity>; b.hi <skip>` (direct branches checked in `0x300000..0x320000`; indirect `br` destinations not enumerated; PRNG non-interference inferred).
++- **Layer B — Runtime measurements (mandatory per run; no outcomes predetermined before execution):**
++  - Same-session gate state (`§2.0`).
++  - Host syscall result (via `strace` on host process or log-only build).
++  - Guest-visible return value.
++  - Guest buffer contents (bytes written beyond returned length; sentinel checks).
++  - Per-iovec contents (independent sentinel verification for multi-iovec `recvmsg`, `readv`, `recvmmsg`).
++  - `MSG_TRUNC` and `MSG_CTRUNC` flags (where applicable).
++  - Outbound peer-side payload length, sequence number, and checksum (`§2.1`, `§2.4b`).
++- **Layer C — UNVERIFIED behavior (hypotheses to test; pending runtime verification):**
++  - Guest-visible return propagation for `recv`, `recvmsg`, and `recvfrom` across runtime-resolved syscall dispatch (`FIX_PROPOSAL.md` §2.5.4) — **pending runtime verification**; do not pre-assert whether a test passes or fails.
++  - `read`, `readv(1)`, `readv(>=2)`, and `recvmmsg` call paths and buffer/copy-out behavior (`§2.2c` `R0`–`R5`) — **pending runtime verification**.
++  - Zero-length runtime behavior (`§2.2b` `Z1`–`Z7`) — **not executed**; **pending runtime verification**.
++  - Runtime gate activation and shortening frequencies — **pending runtime verification**.
++
++### 2.0 Gate-state recording (mandatory, same runtime session)
++
++For every test run, record the gate state **in the same process/runtime session** as the traffic, using the log-only build (`REPORT_RUNTIME_VALIDATION.md` §8) or a root memory read: `ctx+0x18ab`, `ctx+0x18bc`, `ctx+0x1309`, `global+0x1b`, `ctx+0x18c6`, with a timestamp before and after the traffic and the PID. A run without a same-session gate record is **INVALID**: a clean pre-patch run proves nothing if the gate was inactive, and a clean post-patch run proves nothing about the patch. Engine log lines such as `OnBootProgress: progress=100` are NOT accepted as a substitute (equivalence with `ctx+0x18bc` is UNVERIFIED). A session whose gate changes mid-run must be split and reported per state.
++
+ ### 2.1 UDP `sendto` returns full length (primary regression)
+ Compile/run a tiny UDP sender that reports the `sendto` return value:
+ ```c
+@@ -45,14 +71,45 @@ printf("sendto len=%zu ret=%d\n", len, n);
+ ```
+ Steps:
+ 1. Send 32, 128, 512, 1400-byte datagrams to a reachable UDP echo/`nc -u -l` peer on the host LAN.
+-2. **PASS:** `ret == len` on every attempt, over ≥200 datagrams (no randomness).
+-3. **FAIL (pre-patch):** `0 < ret < len` in a random-looking pattern.
++2. **Three different quantities must be recorded separately; none may be inferred from another:** (i) the *guest-visible send return* (`ret` printed by the probe); (ii) the *host syscall result* (what the host `sendto`/`send` returned; obtainable from `strace` on the host process or a log-only build, same session); (iii) the *actual peer-side payload length and checksum*. Pre-patch Template A can rewrite (i) to `N - (r mod N)` **after** the host syscall already sent all `N` bytes (ii = N), so the peer can still receive the complete, correct payload. A short return is NOT evidence of wire-level truncation, and a complete peer payload is NOT evidence that the return was full. The test must compute and report all three per datagram and classify each as: (a) ret == host == peer == len (clean); (b) ret < host == peer == len (guest-visible shortening only, Template A signature); (c) peer < len (true wire truncation, NOT explained by Template A; investigate separately); (d) duplicate/missing sequence numbers at the peer (retry artefact). Do not trust the guest-side return alone. On the peer (host LAN), capture each datagram (e.g. `tcpdump -w` or a receiver logging per datagram) and verify the **actual peer-side payload length and checksum** (e.g. CRC32/SHA-256 of the payload) against what the sender built; embed a sequence number in each payload to detect missing or duplicate datagrams.
++2a. **Post-patch acceptance (if executed after authorization):** class (a) on every attempt (`ret == len` AND host result == `len` AND peer-side length == `len` AND peer-side checksum matches, over ≥200 datagrams) with same-session gate record (§2.0). Note: `len == 1` can never show Template A shortening; use `len >= 32`.
++2b. Add `sendmmsg` batches and TCP `send` stream-integrity checks using **sequence-numbered TCP payloads**: the sender writes a stream of fixed-size records each carrying a monotonically increasing sequence number (plus a per-record checksum); the peer verifies the sequence is gapless, with no repeated or missing records or bytes, and that the total byte count and stream checksum match the sender's. A gap indicates missing bytes; a repeat indicates duplicated bytes after a retry on a short return.
++3. **Pre-patch observation / classification (pending runtime verification):** record observed counts across classes (a)–(d) together with the same-session gate state. Hypothesis to test (not pre-asserted): if the gate is active, class (b) rows (`0 < ret < len` with host result and peer payload complete) may occur. Any class (c) row is a separate wire-truncation defect, not Template A.
+ 
+ Because UDP is atomic, any `0 < ret < len` is the shim; the fixed build must show none.
+ 
+-### 2.2 Template B (probabilistic reduction)
+-Same as 2.1 but with bursts of 1 KB datagrams (≥500). Pre-patch you expect ~50 % short sends;
+-post-patch 0 short sends.
++### 2.2 Template B (inbound receive reduction) — **[CORRECTED]**
++Test the *receive* side, per function (`recv`, `recvfrom`, `recvmsg`, and the statically UNVERIFIED paths `read`, `readv(1)`, `readv(>=2)`, `recvmmsg`). Do not equate a shortened guest-visible return with shortened buffer contents on `recv`/`recvfrom` (the buffer may still hold full `L`); keep `recvmsg`'s proven bounce-buffer copy-out cap separate from `read`/`readv`/`recvmmsg`. For `recvmsg`/`readv`/`recvmmsg` with several iovecs, verify **each iovec independently**: pre-fill every iovec with a distinct sentinel, then check per iovec (a) bytes written == expected share of the returned length, (b) content matches the sent pattern at the right offset, (c) untouched tail still holds the sentinel, and (d) the sum of per-iovec bytes equals the return value. Use `L >= 2` (and several values, e.g. 2, 32, 1400); `L = 1` can never exhibit the symptom and does not count as a pass. Record the gate state per §2.0.
++Procedure: send a known-pattern datagram of `L` bytes from a peer and record separately (Layer B): (a) host syscall result, (b) guest-visible return value, (c) guest buffer bytes beyond the returned length, (d) `msg_flags` incl. `MSG_TRUNC`/`MSG_CTRUNC`, and (e) per-iovec contents.
++- **Hypothesis to test (Layer C, pending runtime verification — do not pre-assert outcome):** whether an active gate produces guest-visible `return < L` on `recv`/`recvfrom`/`recvmsg`, whether `recvmsg` iovecs are filled only to `L'` (statically expected at `0x30fe0c..0x30fe94`), and whether `recv`/`recvfrom` buffers still hold full `L`. `read`, `readv(1)`, `readv(>=2)`, and `recvmmsg` are UNVERIFIED statically and must be measured via §2.2c rather than assuming `recv`/`recvmsg` behavior.
++- **Post-patch acceptance (if executed after authorization):** `guest return == L`, `host result == L`, full buffer and full per-iovec pattern match, `MSG_TRUNC`/`MSG_CTRUNC` unchanged. Do not expect "~50 % short sends"; gate entry (~50 %) and shortening (`r mod L != 0`) are separate, Park–Miller formulas assume a uniformly distributed state over the cycle, and runtime frequency is unmeasured. Report observed counts only.
++
++### 2.2b Zero-length receive tests (revision 3; not executed)
++
++Static result: all three Template B sites are guarded by `cmp x8,#1; b.lt` (`FIX_PROPOSAL.md` §2.6; direct branches checked statically, indirect `br` destinations not enumerated, PRNG non-interference inferred). Static control-flow evidence is not runtime validation; these tests (`Z1`–`Z7`) are **not executed** and are required to validate runtime behaviour. Record the gate state per §2.0 and run the same cases pre-patch and post-patch; results must be identical.
++
++| # | Case | Expected (both builds) |
++|---|---|---|
++| Z1 | Peer sends a zero-length UDP datagram; guest `recvfrom` with a >=32-byte buffer | return `0`, no crash, peer address filled, next datagram still received |
++| Z2 | Same with `recv` (connected UDP socket) | return `0` |
++| Z3 | Same with `recvmsg` (one iovec, 32 bytes) | return `0`, `msg_flags` unchanged, iovec untouched (sentinel intact) |
++| Z4 | `recvmsg` with `iov_len == 0` and `msg_iovlen == 1`, then with `msg_iovlen == 0`, against a pending 32-byte datagram | return `0` (datagram truncated away, as on Linux, `MSG_TRUNC` set); no crash |
++| Z5 | `recv`/`recvfrom` with `len == 0` on a UDP socket with a pending datagram and on a TCP socket | return `0`, no crash; the pending datagram handling (consumed vs. kept) is recorded, not asserted |
++| Z6 | TCP stream EOF: peer `shutdown(SHUT_WR)` after N bytes; guest reads until `0` with `recv`, `recvfrom`, `recvmsg` | all N bytes (sequence-checked) then a clean `0` on every call, repeated calls keep returning `0` |
++| Z7 | Loop of >=1000 mixed zero-length and 1-byte and 32-byte datagrams, sequence-numbered | no missing/duplicate datagram, no return value outside `[0, len]`, no negative values other than documented errno |
++
++Any negative length, hang, or crash in Z1-Z7 on either build is a finding (it would contradict the static guard analysis).
++
++### 2.2c `read` / `readv` / `recvmmsg` tests (paths UNVERIFIED statically)
++
++Because the `read` (socket path), `readv(1)`, `readv(>=2)`, and `recvmmsg` call paths could not be traced (`FIX_PROPOSAL.md` §2.7; `read` does not inherit the proven `recv` behaviour), these tests are what establish their behaviour; none of their results are assumed.
++
++- R0 `read` on a connected UDP/TCP socket: sentinel-fill buffer, send an L-byte pattern (`L>=32`); record return, bytes written beyond the return, and whether the buffer holds full `L` bytes.
++- R1 `readv(1)` on a socket with ONE iovec: sentinel-fill the buffer, send an L-byte pattern (L>=32); record return, bytes written beyond the return, and whether the buffer holds the full L bytes.
++- R2 `readv(>=2)` with 2 and 4 iovecs of uneven sizes (e.g. 7, 9, 16): check each iovec independently (written bytes, offset content, untouched tail); compare the sum with the return.
++- R3 `recvmsg` with 1, 2 and 4 iovecs: same per-iovec checks (the copy-out cap at the reloaded length is PROVEN statically for recvmsg only).
++- R4 `recvmmsg` with `vlen` 1, 2 and 4, each message with its own iovec set: check per message `msg_len` against the bytes actually present in that message's iovecs, per iovec content, and that messages are not skipped or merged; use sequence-numbered datagrams and `MSG_WAITFORONE`/non-blocking variants.
++- R5 For every R0-R4 row record the gate state in the same session; if the gate is inactive the row proves nothing and is marked INCONCLUSIVE.
+ 
+ ### 2.3 Guest DNS still works
+ ```bash
+@@ -110,18 +167,22 @@ I|Titan.UserInfo|onUserLogin: uid=..., isVip=true
+   still present, `.text` size unchanged) so the test is not passing because the whole feature was
+   deleted.
+ 
+-## 7. Acceptance matrix
+-
+-| # | Test | Pre-patch | Post-patch | Blocker |
+-|---|---|---|---|---|
+-| 2.1 | UDP sendto full length (200 pkts) | partial random | full | yes |
+-| 2.2 | burst UDP 50 % loss | ~50 % short | 0 short | yes |
+-| 2.3 | DNS resolves | flaky/broken | stable | yes |
+-| 2.4 | TCP HTTPS/throughput | ok | ok (±10 %) | yes |
+-| 2.5 | large UDP stream | truncated | full | yes |
+-| 3 | boot=100, mount, modem, no ANR | ok | ok | yes |
+-| 4 | VIP state unchanged | isVip=true | unchanged | yes |
+-| 5 | signature/install | passes | passes | yes |
++## 7. Acceptance matrix (Layer A static / Layer B measured / Layer C pending runtime verification)
++
++| # | Test | Layer | Pre-patch baseline | Post-patch criterion (if authorized) | Blocker |
++|---|---|---|---|---|---|
++| 2.0 | Same-session gate state recorded | B | required (measure) | required (measure) | yes |
++| 2.1 | UDP `sendto`: paired guest return, host syscall, peer length/checksum/seq (200+ pkts) | B / C | measure & classify (a)-(d); **pending runtime verification** | class (a) on all pkts (`ret == host == peer == len`) | yes |
++| 2.2 | Inbound receive per function (`recv`, `recvfrom`, `recvmsg`), buffers + `msg_flags` (`L>=2`) | A / B / C | measure Layer B; guest return propagation **UNVERIFIED (pending runtime verification)** | `guest == host == L`, full buffer/iovecs, flags unchanged | yes |
++| 2.4b | Sequence-numbered TCP stream (no gap/dup) | B / C | measure & verify sequence; **pending runtime verification** | gapless, no duplicate/missing bytes | yes |
++| 2.2b | Zero-length receive `Z1`–`Z7` (**not executed**) | A / C | static guard checked only; runtime **pending runtime verification** | identical to pre-patch (`0`, no crash/hang) | yes |
++| 2.2c | `read`, `readv(1)`, `readv(>=2)`, `recvmmsg` `R0`–`R5` (**not executed**) | B / C | **UNVERIFIED — pending runtime verification** | full length, each iovec verified independently | yes |
++| 2.3 | DNS resolves | B / C | measure; **pending runtime verification** | stable resolution + ping | yes |
++| 2.4 | TCP HTTPS/throughput | B | measure; **pending runtime verification** | HTTP 200, full bytes, ±10 % baseline | yes |
++| 2.5 | Large UDP stream (5 MB) | B / C | measure peer counts; **pending runtime verification** | full byte/datagram receipt (normal Wi-Fi loss < 0.1 %) | yes |
++| 3 | Boot=100, mount, modem, no ANR | B | measure baseline | unchanged, no new crashes/ANRs | yes |
++| 4 | VIP state unchanged | B | measure baseline | unchanged | yes |
++| 5 | Signature/install | A / B | `apksigner` passes | `apksigner` + install pass | yes |
+ 
+ ## 8. Evidence to attach to the changelog
+ 
+diff --git a/analysis/integrity-fix/REPORT_BINARY_FORENSICS.md b/analysis/integrity-fix/REPORT_BINARY_FORENSICS.md
+index 7854adab..32480474 100644
+--- a/analysis/integrity-fix/REPORT_BINARY_FORENSICS.md
++++ b/analysis/integrity-fix/REPORT_BINARY_FORENSICS.md
+@@ -121,10 +121,10 @@ The other two Template-A equivalents are `0x30f038…0x30f058` and `0x310750…0
+ (plus the `0x3106e0` variant which additionally tests `[sock+0xf4]==2` and latches `[sock+0x1c5]`;
+ see §3.4).
+ 
+-**Effect:** `sendto()` returns `N - (prng % N)`, a uniform value in `[1, N]`. On a real UDP socket
++**Effect:** `sendto()` returns `N - (prng % N)`, in `[1, N]` (approximately uniform over `[1, N]` only under the assumption of a uniformly distributed PRNG state over the Park–Miller cycle; actual runtime frequency is unmeasured). On a real UDP socket
+ this is impossible (see `ROOT_CAUSE.md` §2), so a partial-positive return is a signature of this shim.
+ 
+-### 3.2 Template B — probabilistic length reduction (3 sites)
++### 3.2 Template B — probabilistic *receive* length reduction (3 sites) **[CORRECTED: inbound, not send-side]**
+ 
+ Canonical disassembly (site W2 gate @ `0x30d32c`, reduction @ `0x30d364`/`0x30d390`):
+ 
+@@ -166,8 +166,7 @@ Canonical disassembly (site W2 gate @ `0x30d32c`, reduction @ `0x30d364`/`0x30d3
+ 
+ Template-B equivalents: `0x30fb5c` (store @ `0x30fbd8`) and `0x310b10` (store @ `0x310b8c`).
+ 
+-**Effect:** with ~50 % probability the pending write/send length is reduced to `L - (prng % L)`
+-before it is used. This is a second, independent impairment layer. (The `%100 >= 50` test is a
++**Effect [revised]:** the block is entered with gate-entry probability ~50 % (`r1 % 100 >= 50`; uniformity unmeasured). Inside it the length becomes `L - (r2 % L)` in the stack length slot (and `recvmsg` caps iovec copy-out at `L'`), so it is actually shortened only if `r2 % L != 0`; `L = 1` can never be shortened. End-to-end guest-visible return propagation across runtime-resolved syscall dispatch is UNVERIFIED (`FIX_PROPOSAL.md` §2.5.4). `r1`/`r2` are consecutive outputs of one LCG; independence is UNVERIFIED, so no combined probability is claimed. This is a second, separate impairment layer (separate code, receive side — see `POST_AUDIT_REVIEW.md`). **[Revision 3]** Each Template B block is preceded by `cmp x8,#1; b.lt` and `cmp x8,<capacity>; b.hi` guards (`0x30d31c`, `0x30fb48`, `0x310b00`), so `L <= 0` never reaches the `SDIV` and `L' = L - (r2 % L)` is in `[1, L]` (direct branches checked statically, indirect branches not enumerated, PRNG non-interference inferred, runtime tests `Z1`–`Z7` not executed; static control-flow evidence is not runtime validation; `FIX_PROPOSAL.md` §2.6). The Template A probability formula assumes a uniformly distributed Park–Miller state; runtime frequency is unmeasured. (The `%100 >= 50` test is a
+ textbook packet-loss probability.)
+ 
+ ### 3.3 PRNG used by both templates (`0x25caa8`)
+@@ -246,8 +245,10 @@ same APK:
+ | `libuserkernel64.so` | yes | 30 | 1 | 1 |
+ | `libuserkernel32emu.so` | yes | 29 | 2 | 2 |
+ | `libuserkernelemu.so` | yes | 1 | 1 | 3 |
+-| `libuserkernel.so` | ARM32 | n/a (different ISA) | 0 | 0 |
+-| `libuserkernel32.so` | ARM32 | n/a (different ISA) | 0 | 0 |
++| `libuserkernel.so` | ARM32 | **[CORRECTED]** equivalent code exists (movw `#0x1383/#0x1394/#0x139e` at `0x228ac0..0x228af0`) | n/a | n/a |
++| `libuserkernel32.so` (in `lib/arm64-v8a/`) | ARM32 | **[CORRECTED]** all six equivalent sites (PRNG `0x15aaf4`) | n/a | n/a |
++
++**[SUPERSEDED]** The previous version of this table searched AArch64 opcode bytes in ARM32 binaries and reported 0 hits; that method was invalid.
+ 
+ (Bytes searched: `69 15 83 52` = `mov w9,#0x18ab`; `eb 34 88 52` = `mov w11,#0x41a7`;
+ `0a 00 b0 12` = `mov w10,#0x7fffffff`. The `w9` counts are a lower bound — other register
+@@ -270,7 +271,7 @@ in this workspace:
+ | `current_base.apk` | `8dd690c6d41c50b1` | yes |
+ | `VPhoneOS_4.13.2_fix.apk` | `287a4918b0f99ffe` | yes |
+ 
+-So the six degradation blocks are live in the installed build as well, at the same offsets.
++So the six degradation blocks are present in the static installed build as well, at the same offsets (runtime activation unverified without same-session gate values).
+ 
+ ## 6. Negative findings (what this region is NOT)
+ 
+diff --git a/analysis/integrity-fix/REPORT_RUNTIME_VALIDATION.md b/analysis/integrity-fix/REPORT_RUNTIME_VALIDATION.md
+index 297872bc..4e7d25b2 100644
+--- a/analysis/integrity-fix/REPORT_RUNTIME_VALIDATION.md
++++ b/analysis/integrity-fix/REPORT_RUNTIME_VALIDATION.md
+@@ -21,7 +21,7 @@ Date: 2026-12-08
+ not be decoded read-only. The `titan_*.log` engine logs, however, are plaintext and contain the
+ boot/network/licence events needed below.
+ 
+-## 2. Boot progress reaches 100 (gate #2 satisfied)
++## 2. Engine boot progress reaches 100 (gate #2 NOT verified)
+ 
+ From `titan_latest.log`:
+ 
+@@ -40,8 +40,7 @@ From `titan_latest.log`:
+ [21252][21433][00:54:26.560]: Engine::OnBootProgress: direct inject input event enabled!
+ ```
+ 
+-This is the same `kernel_ctx+0x18bc` value used by the truncation gate (`cmp #100`). It reaches 100 in
+-a real session, so **gate `progress>=100` is satisfied**.
++**[CORRECTED — revision 2]** The log shows the *engine's* progress event only. Equivalence between engine progress and `kernel_ctx+0x18bc` (the byte compared with `cmp #100` by the gate) is **UNVERIFIED**: the writer of `ctx+0x18bc` was not shown to be this event. The event therefore neither proves that `ctx+0x18bc >= 100` nor that the runtime gate is active. PRIMARY needs all three conditions (`0x18ab & 0x81`, `0x18bc >= 100`, `0x1309 == 0`).
+ 
+ ## 3. Host network is up (so the failure is inside the guest/user-kernel)
+ 
+@@ -138,10 +137,12 @@ Option B — log-only rebuild (no behaviour change):
+   `UK_GATE ab=%02x prog=%d f1309=%02x f18c6=%02x g1b=%02x`
+ - Do not alter the arithmetic; only log. This preserves the symptom while proving activation.
+ 
+-## 9. Acceptance for "proven"
++## 9. Acceptance for runtime activation evidence (diagnostic only; not patch authorization)
+ 
+-Runtime validation is complete when a session shows:
+-- `prog >= 100` (already observed), **and**
++Runtime activation is proved only when a single-session recording shows:
++- `prog >= 100` (native `ctx+0x18bc >= 100`; engine log `progress=100` was observed in an earlier session, equivalence UNVERIFIED), **and**
+ - `(ab & 0x81) != 0` OR `(g1b & 2) != 0` (Template A), or `f18c6 != 0` (Template B), **and**
+ - `f1309 == 0` (primary path),
+-- together with a guest UDP `sendto` returning a positive value `< len`.
++- together with paired host syscall vs. guest-visible `sendto` results in that same session (`REGRESSION_TESTS.md` §2.1).
++
++Establishing runtime activation alone does **not** authorize applying the binary patch; all seven requirements in `FIX_PROPOSAL.md` §6 must be satisfied (status remains **HOLD — NOT AUTHORIZED**).
+diff --git a/analysis/integrity-fix/ROOT_CAUSE.md b/analysis/integrity-fix/ROOT_CAUSE.md
+index 60cc8b84..7ba1602f 100644
+--- a/analysis/integrity-fix/ROOT_CAUSE.md
++++ b/analysis/integrity-fix/ROOT_CAUSE.md
+@@ -1,5 +1,9 @@
+ # ROOT CAUSE — partial UDP `sendto()` return in VPhoneOS 4.13.2
+ 
++> **[POST-AUDIT REVISION — DRAFT]** Template A is an *outbound post-syscall return rewrite*; Template B is an *inbound receive-path* reduction (not outbound truncation). Sections below that say otherwise are marked **[SUPERSEDED]**. See `POST_AUDIT_REVIEW.md`.
++
++> **[POST-AUDIT REVISION 2 — DRAFT]** (a) Engine progress `100` in a log is NOT proof that the native gate is active; equivalence with `ctx+0x18bc` is UNVERIFIED. (b) PRIMARY needs all three conditions. (c) Template A being the only source of short positive returns is NOT established exhaustively (see §2). (d) Template B probability is split into gate-entry and shortening probability (§3.1).
++
+ Status: READ-ONLY. No binary patched.
+ Confidence: **High** that the *mechanism* producing a partial positive `sendto()` return is the
+ vendor send-path degradation block. **Medium** on the exact trigger state (which config bits are set
+@@ -23,23 +27,34 @@ returns a partial positive count for UDP. (Partial positive returns are a `SOCK_
+ concept.)
+ 
+ Therefore a partial-positive UDP `sendto()` inside the VM is *by construction* an artefact of the
+-emulation layer, not of a real kernel short-write. The only code in the emulation layer that produces
+-such a value is the block documented in `REPORT_BINARY_FORENSICS.md`:
++emulation layer, not of a real kernel short-write. The only code identified so far in the emulation layer that produces
++such a value is the Template A block documented in `REPORT_BINARY_FORENSICS.md`:
+ 
+ ```
+-x0 = N - (prng() % N)     ; N = real send length, result in [1, N]
++x0 = N - (prng() % N)     ; N = real host send result, result in [1, N]
++; host syscall result is N (bytes were sent); only the guest-visible return is rewritten.
++; Shortened only if prng % N != 0; N == 1 is never shortened. NOT 100 % truncation.
+ ```
+ 
+-This is a **logical proof of mechanism**: a reduced-positive UDP return can only originate here.
++This shows Template A is **a sufficient mechanism** for a reduced-positive UDP return. Exclusivity is **UNVERIFIED**: it would need an exhaustive review of every return path of every network-related syscall wrapper in `libuserkernel64.so` (and any other loaded emulation layer) for other code that rewrites or clamps a positive result, and no such exhaustive enumeration is on record. Template A is therefore the *identified* source, not a proven *exclusive* source. Template B affects receive paths only and does not shorten `sendto()`.
+ 
+ ## 3. Mechanism (two layers, same feature)
+ 
+ 1. **Template A — direct return truncation** (3 sites: `0x30cc38`, `0x30f058`, `0x310770`):
+    after a successful send of `N` bytes, the wrapper overwrites the return register with
+    `N - (prng % N)`.
+-2. **Template B — probabilistic length reduction** (3 sites: `0x30d3a8`, `0x30fbd8`, `0x310b8c`):
+-   with ~50 % probability (`prng % 100 >= 50`) the *pending length* is reduced to `L - (prng % L)`
+-   before being used, which also yields a short send.
++2. **Template B — inbound receive reduction** (3 sites: `0x30d3a8` recv, `0x30fbd8` recvmsg, `0x310b8c` recvfrom; `0x30fe0c` is the recvmsg copy-out reload of the stored length):
++   when the gate is entered (`prng % 100 >= 50`, see §3.1) the post-syscall *received length* on the stack is reduced to `L - (prng % L)` and returned by each internal socket method (`0x30d450`, `0x30fcc8`, `0x310cb4`).
++      **[SUPERSEDED]** The earlier text said this yields a short *send*; it does not. The host syscall holds the full `L`. End-to-end propagation from the internal socket method `ret` to the **guest-visible return** across runtime-resolved syscall dispatch is **UNVERIFIED** (`FIX_PROPOSAL.md` §2.5.4). For `recv` and `recvfrom`, the buffer is supplied by the caller and a shortened return does not equate to shortened buffer contents (`[sp,#0x1c]` in `recvfrom` is `addrlen`, not data length). By contrast, for `recvmsg` (PROVEN: bounce buffer `0x30f6bc`, per-iovec copy-out capped at the reloaded `L'`, `0x30fe0c..0x30fe94`) the scattered data is capped at `L'`, without `MSG_TRUNC` (kept distinct from guest-visible return). The `read`, `readv(1)`, `readv(>=2)`, and `recvmmsg` paths could not be traced statically and are **UNVERIFIED** (`FIX_PROPOSAL.md` §2.7); `read` does not inherit the proven `recv` behaviour.
++
++### 3.1 Template B probability (gate entry vs. actual shortening)
++
++- **Gate-entry probability** `P_gate`: first PRNG call `r1`; the block is entered iff `r1 % 100 >= 50` (`cmp w8,#0x32; b.lt skip`). This is approximately 50 % if `r1 % 100` is close to uniform; uniformity of the PRNG output was not measured (UNVERIFIED).
++- **Shortening probability** `P_short`: a *second* PRNG call `r2` computes `L' = L - (r2 % L)`. The length is reduced iff `r2 % L != 0`; for a given `L >= 2` this is about `(L-1)/L` *conditional on gate entry*, again assuming near-uniform `r2`.
++- **`L = 1` can never be shortened**: `r2 % 1 == 0`, so `L' = 1`. Entering the gate with `L = 1` is a no-op on the length.
++- Overall `P_short` is NOT stated as `0.5 * (L-1)/L`: `r1` and `r2` are consecutive outputs of one Park–Miller LCG (`s' = 16807*s mod 2^31-1`), so they are deterministic functions of each other and independence is **UNVERIFIED** (not proven, not assumed). Any per-call figure is an estimate; the observable rate also depends on the `L` distribution of real traffic and on the other `0x25caa8` consumers advancing the shared state between calls.
++- Template A uses a single PRNG call and is not gated by the 50 % check; it shortens iff `r % N != 0` (never for `N = 1`). **Assumption for any figure:** the formula `P(shortened) = 1 - floor((2^31-2)/N)/(2^31-2)` (about `(N-1)/N`) is **conditional on a uniformly distributed PRNG state over the Park–Miller cycle**. Actual runtime frequency has **not** been measured. Successive calls are not independent random samples (one deterministic LCG sequence, shared state), so no frequency over several calls follows from the formula.
++- **Zero length (revision 3, static control flow only):** each Template B site is preceded by `cmp x8,#1 ; b.lt <skip>` and `cmp x8,<capacity> ; b.hi <skip>` (`0x30d31c`, `0x30fb48`, `0x310b00`; details and boundaries in `FIX_PROPOSAL.md` §2.6: direct branches checked statically, indirect `br` destinations not enumerated, PRNG non-interference inferred, zero-length runtime tests `Z1`–`Z7` not executed). Under that checked direct control flow and inference, `L <= 0` never reaches the `SDIV`, the PRNG is not called, and a non-zero `L` is not reduced to `0` (`L' = L - (r2 % L)` is in `[1, L]`). `L >= 1` is *not assumed*: it is enforced by the static guard, and static control-flow evidence is not runtime validation. For Template A the `0x30cc38` block is reached only after `cmp x0,#1; b.lt` (`0x30cba8`), PROVEN statically; the other two Template A blocks are structurally identical but their predecessor paths were not individually traced (UNVERIFIED). AArch64 `SDIV` by zero (no trap, quotient 0) is documented as architectural background only; the path is not reachable on the checked direct paths.
+ 
+ Both use the same internal Park–Miller PRNG (`0x25caa8`, 16807 mod 2^31-1, state `0x6e39f8`), not libc
+ `rand()`. This is consistent with a deliberate "weak/unreliable network" simulation or a
+@@ -47,7 +62,7 @@ degradation-on-condition feature, not an accidental bug.
+ 
+ ## 4. Trigger condition (the gate chain)
+ 
+-Both layers are gated identically (two fallback variants):
++Both layers are gated identically (two fallback variants). **PRIMARY requires ALL THREE conditions simultaneously** (`0x18ab & 0x81 != 0` AND `0x18bc >= 100` AND `0x1309 == 0`); satisfying one or two of them is not enough. FALLBACK_A and FALLBACK_B are separate alternative paths with their own conditions.
+ 
+ ```
+ kernel_ctx = [tls_net_ctx + 0x398]
+@@ -63,9 +78,9 @@ Evidence for each gate is in `REPORT_BINARY_FORENSICS.md` §3–§4.
+ 
+ ### What is known about the gate values at runtime
+ 
+-- `kernel_ctx[0x18bc] >= 100`: **satisfied**. `titan_latest.log` shows
++- `kernel_ctx[0x18bc] >= 100`: **UNVERIFIED**. `titan_latest.log` shows
+   `Engine::OnBootProgress: progress=100` (00:54:26.560) followed by
+-  `direct inject input event enabled!`. See `REPORT_RUNTIME_VALIDATION.md`.
++  `direct inject input event enabled!`. This records an *engine-level* progress event only. That the engine progress value is the same quantity as the byte at `ctx+0x18bc` (same writer, same lifetime, same ctx instance) is **not verified**, so the log does not prove the runtime gate condition and does not show the gate is active. See `REPORT_RUNTIME_VALIDATION.md`.
+ - `kernel_ctx[0x18ab]`, `kernel_ctx[0x1309]`, `global_settings[0x1b]`, `kernel_ctx[0x18c6]`:
+   **not directly observed** (logs are compressed/encrypted; no root to read process memory; app not
+   running during analysis). Their init shows `0x18a8` is a copied 64-bit flag word and `0x1308` is
+@@ -107,18 +122,13 @@ is gated by the config bits in §4.
+ 
+ ## 7. Conclusion
+ 
+-- **Root cause (mechanism):** vendor-implemented send-path degradation in `libuserkernel64.so`
+-  (`N - prng%N` plus ~50 % length reduction), gated by `ctx+0x18ab` / `ctx+0x18bc>=100` /
++- **Root cause (mechanism):** vendor-implemented return/length degradation in `libuserkernel64.so`
++  (outbound `N - prng%N` post-syscall at three Template A sites; inbound stack length `L - prng%L` at three Template B sites with `recvmsg` bounce copy-out capped at `L'`, while Template B guest-visible return propagation and `read`/`readv`/`recvmmsg` paths are **UNVERIFIED**). Scope: AF_INET/AF_INET6 sockets only (AF_UNIX/AF_NETLINK use other factories). Activation at runtime is **unproven**, gated by `ctx+0x18ab` / `ctx+0x18bc>=100` /
+   `ctx+0x1309==0` (fallbacks: global settings bit1, `ctx+0x18c6`).
+-- **Why now:** boot progress reaches 100 (observed), so the `progress>=100` gate is live; the remaining
+-  config bits determine whether the block fires and are the most likely coupling point to the VIP
+-  bypass (leading hypothesis).
++- **Why now:** UNVERIFIED. Engine progress 100 was logged, but its equivalence with `ctx+0x18bc` is unproven, and PRIMARY additionally needs `ctx+0x18ab & 0x81 != 0` and `ctx+0x1309 == 0` (or a fallback). Coupling to the VIP bypass remains a hypothesis only.
+ - **Not the cause:** APK signature/integrity (arm64 pin matches), libc `rand`, and the user's existing
+   binary patches (none touch this region).
+ 
+-## 8. What would raise confidence to "proven" (read-only, not executed here)
++## 8. What would raise runtime confidence (diagnostic only; not patch authorization)
+ 
+-Either (a) root shell → read the four bytes at the resolved addresses in the running app, or (b) run a
+-temporary log-only build that prints the four gate values (the repo already has a UK_DIAG logging code
+-cave that can be reused). Procedure and expected values are in `REPORT_RUNTIME_VALIDATION.md` §6 and
+-`REGRESSION_TESTS.md`.
++Diagnostic collection options (not executed here): (a) root shell → read the four bytes at the resolved addresses in the running app, or (b) run a temporary log-only build that prints the gate values (`REPORT_RUNTIME_VALIDATION.md` §8) alongside paired host/guest syscall measurements (`REGRESSION_TESTS.md` §2.0–§2.2). Obtaining runtime evidence alone does **not** authorize applying the binary patch; all seven requirements in `FIX_PROPOSAL.md` §6 must be satisfied (status remains **HOLD — NOT AUTHORIZED**).
+diff --git a/analysis/integrity-fix/POST_AUDIT_CHANGELOG.md b/analysis/integrity-fix/POST_AUDIT_CHANGELOG.md
+new file mode 100644
+index 00000000..599362da
+--- /dev/null
++++ b/analysis/integrity-fix/POST_AUDIT_CHANGELOG.md
+@@ -0,0 +1,67 @@
++# POST_AUDIT_CHANGELOG (DRAFT — DOCUMENTATION REVIEW — NOT APPLIED)
++
++Line numbers refer to the unmodified `a4802d10` files. Historical content is kept; superseded text is marked in the drafts. No binary was modified; the six-site patch is not applied.
++
++## File inventory (matches `git status --short` / `git diff --stat a4802d10`)
++
++| File | State vs `a4802d10` |
++|---|---|
++| `analysis/integrity-fix/ROOT_CAUSE.md` | modified |
++| `analysis/integrity-fix/FIX_PROPOSAL.md` | modified |
++| `analysis/integrity-fix/REGRESSION_TESTS.md` | modified |
++| `analysis/integrity-fix/REPORT_BINARY_FORENSICS.md` | modified |
++| `analysis/integrity-fix/REPORT_RUNTIME_VALIDATION.md` | modified |
++| `analysis/integrity-fix/INDEX.md` | modified |
++| `analysis/integrity-fix/POST_AUDIT_REVIEW.md` | new (untracked) |
++| `analysis/integrity-fix/POST_AUDIT_CHANGELOG.md` | new (untracked) |
++| `analysis/integrity-fix/PATCH_CHANGELOG.md` | **unchanged** (restored byte-identical from `a4802d10`) |
++| `analysis/integrity-fix/REPORT_SIGNATURE_INTEGRITY.md` | **unchanged** (restored byte-identical from `a4802d10`) |
++| `analysis/INDEPENDENT_AUDIT.md` | untracked, pre-existing, not edited here |
++
++## Changes
++
++| # | Document (line) | Before | After |
++|---|---|---|---|
++| 1 | ROOT_CAUSE.md:40-42 | Template B reduces pending length "which also yields a short send" | Template B is inbound; host syscall holds full L; return and recvmsg copy-out are reduced (readv/recvmmsg claims withdrawn as UNVERIFIED in revision 3, see rows 25-27) |
++| 2 | ROOT_CAUSE.md:30 | `x0 = N - prng%N` presented as truncating a send | host result stays N; only the guest-visible return changes; not 100 % (N=1 never) |
++| 3 | ROOT_CAUSE.md:110 | "send-path degradation" | return-value degradation, AF_INET/AF_INET6 only, activation unproven |
++| 4 | ROOT_CAUSE.md:29,37 | Template A "the only code" / "can only originate here" | "only code identified so far"; exclusivity UNVERIFIED (no exhaustive enumeration) |
++| 5 | ROOT_CAUSE.md:70-72 | "`ctx+0x18bc >= 100` satisfied" from engine `progress=100` | UNVERIFIED; engine progress ≠ proven `ctx+0x18bc`; log does not show gate active |
++| 6 | ROOT_CAUSE.md:52-54 | gate chain listed | PRIMARY explicitly requires all three conditions |
++| 7 | ROOT_CAUSE.md:117-119 | "Why now: progress 100 observed, gate is live" | "Why now: UNVERIFIED" |
++| 8 | ROOT_CAUSE.md (new §3.1) | ~50 % stated for Template B | gate-entry vs shortening probability separated; independence of consecutive LCG outputs UNVERIFIED and not assumed; `L=1` can never be shortened |
++| 9 | REPORT_BINARY_FORENSICS.md:127 | Template B "length reduction" (send) | receive-side; classification A-E in POST_AUDIT_REVIEW §4 |
++| 10 | REPORT_BINARY_FORENSICS.md:169-170 | "with ~50 % probability ... reduced" / "independent impairment layer" | gate-entry ~50 %, shortening needs `r2 % L != 0`, `L=1` never; no combined probability claimed |
++| 11 | REPORT_BINARY_FORENSICS.md:249-250 | ARM32 libs: 0 hits | invalid method; equivalent code in `libuserkernel32.so` and `libuserkernel.so` |
++| 12 | REPORT_BINARY_FORENSICS.md:209 | truncation "not restricted to UDP" | confirmed, and further bounded to AF_INET/AF_INET6 (AF_UNIX/NETLINK use other factories) |
++| 13 | REPORT_RUNTIME_VALIDATION.md:24,43-44 | "gate #2 satisfied"; "same `ctx+0x18bc` value" | heading and text: not verified; engine event only; one of three primary conditions |
++| 14 | FIX_PROPOSAL.md:42,59-60 | Template B fix described as send-length fix | inbound receive fix; NOP safety re-proved |
++| 15 | FIX_PROPOSAL.md:61,80-94 | single generic liveness note; comment "x8 then used for the send length" | note replaced; incorrect comment withdrawn |
++| 16 | FIX_PROPOSAL.md (new §2.5) | none | per-site (0x30d3a8, 0x30fbd8, 0x310b8c) instruction windows, register liveness, flags; `0x30fe0c` kept as recvmsg copy-out reload; site-3 and slot-reader gaps marked UNVERIFIED |
++| 17 | FIX_PROPOSAL.md:101,103 | send semantics restored | outbound return and inbound return/copy-out restored; 32-bit libs not covered; ARM32 explicitly excluded (§2.5.4) |
++| 18 | REGRESSION_TESTS.md:49-55, 118 | "~50 % short sends" for Template B | per-function receive tests; len=1 cannot show symptom |
++| 19 | REGRESSION_TESTS.md (new §2.0) | gate state mentioned | gate-state recording in the same runtime session required; run invalid without it |
++| 20 | REGRESSION_TESTS.md §2.1 | guest-side return only | peer-side payload length + checksum + sequence number |
++| 21 | REGRESSION_TESTS.md §2.2 | per-function receive | each iovec verified independently |
++| 22 | REGRESSION_TESTS.md §2.1 item 2b, §7 | TCP duplicate-byte check, loosely worded | sequence-numbered TCP records detect duplicate/missing bytes; acceptance rows 2.0, 2.4b added |
++| 23 | INDEX.md:1,25-29 | send-path investigation; "only possible source"; "progress 100 observed" | revision banner; Template A "identified source" (exclusivity UNVERIFIED); Template B receive-side with probability split; progress equivalence UNVERIFIED |
++| 24 | FIX_PROPOSAL.md (new §2.6) | `L >= 1` not examined | per-site zero-length guards (`cmp x8,#1; b.lt`) with exact disassembly; SDIV-by-zero behaviour documented as unreachable background; Template A `0x30cc38` entry proven, other two UNVERIFIED |
++| 25 | FIX_PROPOSAL.md (new §2.7) | readv/recvmmsg assumed | traced socket class slots and recvmsg bounce/copy-out; readv and recvmmsg marked UNVERIFIED (syscall slots are self-referencing trampolines) |
++| 26 | ROOT_CAUSE.md §3.1, §3 item 2 | `readv(>=2)` copy-out claim; no zero-length analysis; Template A formula unqualified | claim restricted to recvmsg; zero-length bullet; uniform-state assumption stated, no measured frequency, no independent-samples implication |
++| 27 | POST_AUDIT_REVIEW.md §3, §4 table, §4.1, §5 table | `readv(1)`/`readv(>=2)`/`recvmmsg` rows asserted | formula qualified; rows set to UNVERIFIED; §4.1 evidence summary |
++| 28 | REGRESSION_TESTS.md §2.1, §2.2, new §2.2b, §2.2c, §7 | outbound short return treated as the symptom | guest return vs host syscall result vs peer payload separated (classes a-d); zero-length tests Z1-Z7; readv/recvmmsg tests R1-R5; matrix rows |
++| 29 | REPORT_BINARY_FORENSICS.md:124,169-170,274; REPORT_RUNTIME_VALIDATION.md §9; REGRESSION_TESTS.md §2.2; INDEX.md; POST_AUDIT_REVIEW.md §4-5 | unqualified uniform/live/progress=100/readv(>=2)/recvfrom-guest-buffer summaries | reconciled across all 8 docs: uniform-state assumption, static presence vs runtime activation, `read`/`readv`/`recvmmsg` UNVERIFIED, `recvfrom` caller-supplied buffer |
++| 30 | POST_AUDIT_REVIEW.md:3, §4-5; FIX_PROPOSAL.md:5-8, §2.6-2.7, §6; ROOT_CAUSE.md §3, §3.1; REGRESSION_TESTS.md §2.2, §2.2b, §2.2c, §7; INDEX.md | "No binary, APK, or tracked file was changed"; `recv / read` shared row; "activation is pending one runtime assertion"; compressed guard wording | consistency pass: exact file/commit status in POST_AUDIT_REVIEW.md; `recv` and `read` separated (`read`/`readv(1)`/`readv(>=2)`/`recvmmsg` all UNVERIFIED); same-session gate + guest/host requirement in FIX_PROPOSAL.md; explicit zero-length evidence boundaries (direct branch scan, unenumerated `br`, PRNG inference, `Z1`–`Z7` not executed, static != runtime); `recv`/`recvfrom` buffer vs return separated from `recvmsg` bounce copy-out |
++| 31 | FIX_PROPOSAL.md §2.2, §2.3, §2.5.1-2.5.4, §6; POST_AUDIT_REVIEW.md §1, §4-5, §9; ROOT_CAUSE.md §3, §7-8; REGRESSION_TESTS.md §2.0a, §2.1-2.2, §7; REPORT_BINARY_FORENSICS.md §3.2; REPORT_RUNTIME_VALIDATION.md §9; INDEX.md | Template B guest-visible return stated as `L'`; `0x310c48` vs `[sp,#0x1c]` unresolved; §6 used "either"/"or"; acceptance matrix assumed pre-patch `partial random`/`return < L`/`truncated` | surgical revision: traced method tails (`0x30d450`, `0x30fcc8`, `0x310cb4`) and `[sp,#0x1c]` (`addrlen`); marked Template B guest-visible return **UNVERIFIED** across runtime-resolved dispatch in new evidence matrix; unified 7 mandatory authorization criteria (`HOLD — NOT AUTHORIZED`, no `either`/`or`); separated acceptance criteria into Static / Measured / UNVERIFIED layers |
++
++## Refinements to INDEPENDENT_AUDIT.md (not edited here)
++
++1. AF_UNIX/IPC is not routed through `.bss:0x780ed0`.
++2. `sendmmsg` is `0x3dbe98` (helper `0x3dbd44`), not `0x449cbc/0x449d04` (thin wrapper).
++3. `libuserkernel32emu.so` is 7,550,928 B, SHA-256 `b6b73470…`; the quoted size/hash is stale.
++4. "100 % probability" is not exact (see review §3).
++5. `libuserkernel32.so` is under `lib/arm64-v8a/`.
++
++## Not changed
++
++`REPORT_SIGNATURE_INTEGRITY.md` and `PATCH_CHANGELOG.md` are byte-identical to `a4802d10` (an earlier draft deleted them; restored).
+diff --git a/analysis/integrity-fix/POST_AUDIT_REVIEW.md b/analysis/integrity-fix/POST_AUDIT_REVIEW.md
+new file mode 100644
+index 00000000..258f4c0b
+--- /dev/null
++++ b/analysis/integrity-fix/POST_AUDIT_REVIEW.md
+@@ -0,0 +1,119 @@
++# POST-AUDIT REVIEW — VPhoneOS 4.13.2 (DRAFT, not applied)
++
++Baseline: `a4802d10` (HEAD == origin/main), parent `2d084f83`. Mode: documentation-only (read-only binary analysis).
++- No binary or APK was modified.
++- Six tracked documentation files were modified.
++- Two new documentation files were created.
++- No Git commit or push was created.
++Reference audit: `ngewa/myapk` `INDEPENDENT_AUDIT.md` (blob `08303547…`, SHA-256 `6de52172…`, 412 lines).
++
++## 1. Verdict
++
++- Documentation revision: **DOCUMENTATION CONSISTENCY PASS — NOT APPLIED** (pending final review).
++- Binary patch: **HOLD — NOT AUTHORIZED**. All seven mandatory authorization requirements (`FIX_PROPOSAL.md` §6) must be satisfied before any binary modification; none are currently complete (same-session runtime gate/paired syscall evidence is missing, owner intent/scope approval is pending, 32-bit scope is undecided, and UNVERIFIED risks remain).
++
++## 2. Evidence hierarchy
++
++1. Static ELF bytes and disassembly (reproducible).
++2. Single-session runtime logs that were observed directly.
++3. Cross-session or other-build logs (context only).
++4. Hypotheses (licence, weak-network intent). Not evidence.
++
++## 3. Template A: outbound, post-syscall return rewrite
++
++Offsets `0x30cc38`, `0x30f058`, `0x310770`. Original `add x0, x20, x8`; proposed `mov x0, x20`.
++
++- `x20` is saved from the host return value (`mov x20, x0`) before the PRNG call. It is callee-saved under AAPCS64, so it survives the call.
++- Formula: `N' = N - (r mod N)`.
++- The host syscall result (full `N`) is distinguished from the value returned to the guest (`N'`). A short positive return does not by itself prove the wire payload was shortened. The bytes were already sent.
++- Consequences: UDP retry duplicates datagrams; TCP retry can duplicate stream bytes; application accounting is wrong; higher-level protocols (e.g. TLS) can fail.
++- `sendmmsg` (`0x3dbe98`, helper `0x3dbd44`) stops its batch early when `sendmsg` returns less than `msg_len` (`0x3dbf2c`).
++- Probability: the gate is entered with probability 1 when ACTIVE_A holds. Actual shortening happens only when `r mod N != 0`. **The formula below is conditional on a uniformly distributed PRNG state over the Park–Miller cycle. Actual runtime frequency has not been measured.** It describes one draw from that idealised distribution; it does not imply independent random samples across calls and is not a measured probability:
++  - `N = 1`: never shortened.
++  - `N >= 2`: P(shortened) = 1 - floor((2^31-2)/N)/(2^31-2), about (N-1)/N (50 % for N=2, ~96.9 % for N=32). It is never 100 %.
++- Corrects `INDEPENDENT_AUDIT.md` lines 208 and 402 ("100 %"). The three sites are structurally equivalent.
++
++## 4. Template B: inbound receive path
++
++Offsets `0x30d3a8` (recv), `0x30fbd8` (recvmsg), `0x310b8c` (recvfrom), plus the copy-out reload at `0x30fe0c`. It is not an outbound send reduction.
++
++### Template B evidence matrix
++
++| Site | Stack length reduction | Copy-out effect | Guest-visible return | Evidence boundary |
++|---|---|---|---|---|
++| `recv` (`0x30d3a8`, reload `0x30d3d4`) | **PROVEN** (`[sp,#0x18] := L'`) | None inside `0x30d0e0`; host writes full `L` into caller-supplied buffer (`x22`) | **UNVERIFIED** | Method `0x30d0e0` returns `L'` at `0x30d450: ret` (**PROVEN**); indirect slot `+0x1d0` has non-preserving callers and syscall table dispatch is runtime-resolved |
++| `recvmsg` (`0x30fbd8`, reload `0x30fe0c`) | **PROVEN** (`[x29,#-0x40] := L'`) | **PROVEN**: bounce `[sp,#0x28]` holds `L`; `0x30fe0c..0x30fe94` scatters only `L'` across iovecs | **UNVERIFIED** | Copy-out cap at `L'` and method `0x30f55c` return (`0x30fcc8: ret`) are traced (**PROVEN**); syscall slot `0x737200` is a runtime-resolved trampoline (`0x469b78`); copy-out != guest return |
++| `recvfrom` (`0x310b8c`, load `0x310c48`) | **PROVEN** (`[x29,#-0x20] := L'`) | None for payload inside `0x310880`; host writes full `L` into caller buffer (`x24`); `[sp,#0x1c]` (`0x310bb8`) is `addrlen` for `sockaddr` copy-out | **UNVERIFIED** | `0x310c48` loads `[x29,#-0x20]` (`L'`) to `0x310cb4: ret` (**PROVEN**); syscall slot `0x7371d8` is a runtime-resolved trampoline (`0x4699f8`), so guest return propagation is unverified |
++
++| Function | A: host syscall length | B: host buffer | C: guest buffer / copy-out | D: internal method return vs. guest-visible return |
++|---|---|---|---|---|
++| `recv` | full L | caller-supplied buffer (guest vs. bounce depends on the caller) | written by host into that buffer; shortened return does not mean shortened buffer contents | method `0x30d0e0` returns `L'` (`0x30d450: ret`, PROVEN); guest-visible return **UNVERIFIED** |
++| `read` | UNVERIFIED | UNVERIFIED (`read` does not inherit the proven `recv` behaviour) | UNVERIFIED | UNVERIFIED |
++| `readv(1)` | UNVERIFIED | UNVERIFIED (syscall slot is a runtime-resolved trampoline, not traceable statically) | UNVERIFIED | UNVERIFIED |
++| `readv(>=2)` | UNVERIFIED | UNVERIFIED (syscall slot is a runtime-resolved trampoline, not traceable statically) | UNVERIFIED | UNVERIFIED |
++| `recvmsg` | full L | bounce `[sp,#0x28]` allocated whenever total iovec length > 0, for any iovec count (`0x30f6bc`) | **PROVEN**: only `L'` scattered, each iovec `min(iov_len, remaining)` (`0x30fe0c..0x30fe94`; kept separate from `read`/`readv`/`recvmmsg`) | method `0x30f55c` returns copy-out sum `L'` (`0x30fcc8: ret`, PROVEN on non-faulting `L'<=0xffffffff`); guest-visible return **UNVERIFIED** |
++| `recvmmsg` | UNVERIFIED | UNVERIFIED (no mmsghdr loop calling the recvmsg slot found; syscall slot is a trampoline) | UNVERIFIED | UNVERIFIED |
++| `recvfrom` | full L | caller-supplied buffer (guest vs. bounce depends on the caller) | written by host into that buffer, peer address intact; `[sp,#0x1c]` is `addrlen` | method `0x310880` returns `L'` (`0x310c48` -> `0x310cb4: ret`, PROVEN on non-faulting `addrlen`); guest-visible return **UNVERIFIED** |
++
++- `MSG_TRUNC` from the kernel is preserved. The synthetic reduction does not set `MSG_TRUNC`; `MSG_CTRUNC` is ORed only on a real control-buffer overflow.
++- `0x30fe0c` (`ldur w22,[x29,#-0x40]`) is the copy-out reload. NOP-ing `0x30fbd8` restores `w22 = L`.
++- NOP safety at all three sites: `x8` is loaded a few instructions earlier, `x9`/`x10` are dead afterwards, `add` (no S) does not set flags, and the next instruction stores `x8` back to the same slot. See `FIX_PROPOSAL.md` §2.5.
++
++### 4.1 Zero-length and readv/recvmmsg evidence (revision 3)
++
++- Each Template B site is guarded by `cmp x8,#1; b.lt <skip>` and `cmp x8,<capacity>; b.hi <skip>` (`0x30d31c`/`0x30d320`, `0x30fb48`/`0x30fb4c`, `0x310b00`/`0x310b04`). Evidence boundaries (`FIX_PROPOSAL.md` §2.6):
++  - Direct branch scan: statically checked (`0x300000..0x320000`, no external direct entry).
++  - Indirect branch destinations (`br`): not enumerated.
++  - PRNG side-effect assumption (`bl 0x25caa8` does not modify the length stack slot): inference.
++  - Zero-length runtime tests `Z1`–`Z7`: not executed.
++  - Static control-flow evidence must not be described as runtime validation.
++- `read`, `readv(1)`, `readv(>=2)`, `recvmmsg`: `read` does not inherit the proven `recv` path, and the syscall table slots (`0x736d68`, `0x7372f8`, and `recvfrom` `0x7371d8`, `recvmsg` `0x737200`) hold trampolines that branch through their own slot, so the real implementation is not statically resolvable. Claims about direct vs. bounce buffers for `read`/`readv`, and about `recvmmsg` reaching the Template B `recvmsg` path, are **UNVERIFIED** and are kept separate from `recvmsg`'s proven bounce-buffer copy-out. Shared helper names were not used as evidence.
++
++## 5. Scope (corrects the reference audit)
++
++`sys_socket` / `sys_socketpair` dispatch by domain. AF_INET and AF_INET6 use `[netns+0xc0]` (`.bss:0x780ed0`, which holds all six methods). AF_UNIX uses `[netns+0xd0]` and AF_NETLINK `[netns+0xe0]`. These do not reach the gates, so the reference audit's IPC claim is **not supported**. A scan of all 41 `.text` SDIV instructions found no other `prng % N` block outside `0x30cc2c..0x310b80`.
++
++| Function | Direction | Socket types | Return affected | Payload affected |
++|---|---|---|---|---|
++| send / write | out | AF_INET(6) DGRAM, STREAM, RAW | yes (A) | no (wire bytes already sent) |
++| sendmsg / sendmmsg | out | same | yes (A) | no; sendmmsg batch aborts early |
++| sendto | out | same | yes (A) | no |
++| `recv` | in | same | Template B stack + method return `L'` (`0x30d450`); guest-visible return **UNVERIFIED** | caller-supplied buffer; shortened return does not shorten buffer contents |
++| `read` | in | same | UNVERIFIED (`read` does not inherit `recv`) | UNVERIFIED |
++| `readv(1)` | in | same | UNVERIFIED | UNVERIFIED |
++| `readv(>=2)` | in | same | UNVERIFIED | UNVERIFIED |
++| `recvmsg` | in | same | Template B stack + copy-out + method return `L'` (`0x30fcc8`); guest-visible return **UNVERIFIED** | yes: bounce-buffer iov copy-out capped at `L'` (PROVEN) |
++| `recvmmsg` | in | same | UNVERIFIED | UNVERIFIED |
++| `recvfrom` | in | same | Template B stack + method return `L'` (`0x310c48` -> `0x310cb4`); guest-visible return **UNVERIFIED** | caller-supplied buffer; shortened return does not shorten buffer contents |
++
++## 6. 32-bit and sibling binaries
++
++- `libuserkernel32emu.so` (7,550,928 B, SHA-256 `b6b73470…`): the reference audit's size/hash is stale. Exact sites: A `0x3096e4`, `0x30b9ac`, `0x30d3dc`; B `0x309e5c`, `0x30c84c` (reload `0x30ca58`), `0x30d7f8`. PRNG `0x257884`.
++- `lib/arm64-v8a/libuserkernel32.so` (ARM32): equivalent logic. Gates at `0x235958`, `0x238774`, `0x23a390`; PRNG `0x15aaf4`. This **refutes** `REPORT_BINARY_FORENSICS.md` §5, which searched AArch64 opcodes in ARM32 files.
++- `lib/armeabi-v7a/libuserkernel.so` (ARM32): the same structure exists under different ctx offsets (`0x1383`, `0x1394`, `0xef5`, `0x139e`) at `0x228ab0..0x228b3c`.
++- `libuserkernelemu.so`: no Template A pattern in `0x300000..0x312000`; two Template B-like `add x8,x8,x9` at `0x302f24` and `0x3032b4`. Not fully analysed (UNVERIFIED).
++
++## 7. Runtime gate status
++
++PRIMARY = `(ab & 0x81) != 0 && ctx+0x18bc >= 100 && ctx+0x1309 == 0`; ACTIVE_A = PRIMARY or FALLBACK_A; ACTIVE_B = PRIMARY or FALLBACK_B.
++
++- Observed: `progress=100` in one session (`titan_latest.log`).
++- Unknown: `0x18ab`, `0x1309`, `global+0x1b`, `0x18c6`. Reaching 100 % does not activate the gate.
++- `UK_DIAG` lines come from a different instrumentation build, so their meaning is inference only.
++- Needed to close the gap: one session recording all gate values and a short return, with a short-return count, from the same session.
++
++## 8. Intent
++
++Confirmed: the code exists in the shipped binary. Hypothesised and unproven: licence-derived gating, weak-network simulation. Whether to keep, disable, or fix the source of the flag is an owner decision, separate from the technical findings.
++
++## 9. Blockers and authorization requirements (`HOLD — NOT AUTHORIZED`)
++
++Patch authorization requires **all seven** conditions in `FIX_PROPOSAL.md` §6 simultaneously (no partial approval or implicit waiver):
++
++1. Single-session runtime evidence available.
++2. Same-session runtime gate values (`ctx+0x18ab`, `ctx+0x18bc`, `ctx+0x1309`, `global+0x1b`, `ctx+0x18c6`) recorded.
++3. Paired host syscall result and guest-visible result recorded in the same session.
++4. Reproducible regression baseline and test results (`REGRESSION_TESTS.md`).
++5. Explicit owner approval of patch intent and scope.
++6. Explicit decision on 32-bit and sibling binaries (`libuserkernel32emu.so`, `libuserkernel32.so`, `libuserkernel.so`, `libuserkernelemu.so`, plus `libuserkernelemu.so` analysis completion).
++7. Review of all relevant risks and UNVERIFIED findings (including Template B guest-visible return propagation and `read`/`readv`/`recvmmsg` paths).
